@@ -1,0 +1,61 @@
+--source include/not_windows.inc
+--source include/have_debug.inc
+
+--echo #
+--echo # Shutdown while a connection waits for a pool worker to create its THD
+--echo #
+
+--let $restart_parameters = restart:--thread-handling=pool-of-threads --thread-pool-size=2
+--source include/restart_mysqld.inc
+--source include/have_pool_of_threads.inc
+
+# The client would sleep for 10 minutes if it logged in, which would hold up
+# shutdown until it ended.
+SET GLOBAL debug = '+d,threadpool_delay_create_thd';
+--let $pid_file = $MYSQLTEST_VARDIR/tmp/threadpool_thd_in_worker_shutdown.pid
+--let $client_output = $MYSQLTEST_VARDIR/tmp/threadpool_thd_in_worker_shutdown.out
+--let $command = $MYSQL
+# Both streams go to the file, or mysqltest would wait for the client to exit.
+# Without SSL, a login cut short reports "Lost connection ... at '<step>'".
+--let $command_opt = --protocol=tcp --host=127.0.0.1 --port=$MASTER_MYPORT --user=root --ssl-mode=DISABLED -e "SELECT SLEEP(600)" > $client_output 2>&1
+--source include/start_proc_in_background.inc
+--let $wait_condition = SELECT VARIABLE_VALUE = 2 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Threads_connected'
+--source include/wait_condition.inc
+
+--let $mysqld_pid_file = `SELECT @@GLOBAL.pid_file`
+--let $server_pid_copy = $MYSQLTEST_VARDIR/tmp/threadpool_thd_in_worker_shutdown.server_pid
+--copy_file $mysqld_pid_file $server_pid_copy
+--source include/expect_crash.inc
+--exec kill -TERM `cat $mysqld_pid_file`
+--source include/wait_until_disconnected.inc
+
+--echo # The server exits instead of waiting for the queued connection
+--let _SERVER_PID_COPY = $server_pid_copy
+--perl
+  use strict;
+  use Errno;
+  my $file = $ENV{'_SERVER_PID_COPY'};
+  open(my $f, '<', $file) or die "opening $file: $!\n";
+  my $pid = <$f>;
+  close($f);
+  chomp($pid);
+  for (1 .. 120) {
+    exit(0) if (!kill(0, $pid) && $! == Errno::ESRCH);
+    select(undef, undef, undef, 0.5);
+  }
+  die "mysqld $pid did not exit within 60 s of SIGTERM\n";
+EOF
+--source include/wait_proc_to_finish.inc
+
+--let $restart_parameters =
+--source include/start_mysqld.inc
+
+--let $assert_text = The queued client lost its connection while logging in
+--let $assert_file = $client_output
+--let $assert_select = Lost connection to MySQL server at
+--let $assert_count_condition = >= 1
+--source include/assert_grep.inc
+
+--remove_file $pid_file
+--remove_file $client_output
+--remove_file $server_pid_copy

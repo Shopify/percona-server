@@ -111,6 +111,8 @@ typedef I_P_List<
 
 struct connection_t {
   THD *thd;
+  // Owns the accepted socket until a worker creates the THD from it.
+  Channel_info *channel_info;
   thread_group_t *thread_group;
   connection_t *next_in_queue;
   connection_t **prev_in_queue;
@@ -120,6 +122,9 @@ struct connection_t {
   bool waiting;
   uint tickets;
   ulonglong queue_enter_time;
+  // Picks the group. The THD, and so the thread id, only exist once a worker
+  // has created them.
+  uint group_key;
 };
 
 typedef I_P_List<connection_t,
@@ -1033,17 +1038,17 @@ static void queue_put(thread_group_t *thread_group, connection_t *connection) {
   DBUG_ENTER("queue_put");
 
   mysql_mutex_lock(&thread_group->mutex);
-  connection->tickets = connection->thd->variables.threadpool_high_prio_tickets;
+  const bool admin = connection->channel_info->is_admin_connection();
   mark_queue_enter(connection);
   // put new admin connection into high prio queue instead of normal
   // to be able to login when threadpool is exhausted
-  if (connection->thd->is_admin_connection()) {
+  if (admin) {
     thread_group->high_prio_queue.push_back(connection);
   } else {
     thread_group->queue.push_back(connection);
   }
   if (thread_group->active_thread_count == 0)
-    wake_or_create_thread(thread_group, connection->thd->is_admin_connection());
+    wake_or_create_thread(thread_group, admin);
 
   mysql_mutex_unlock(&thread_group->mutex);
 
@@ -1230,14 +1235,15 @@ static void wait_end(thread_group_t *thread_group) noexcept {
   Allocate/initialize a new connection structure.
 */
 
-static connection_t *alloc_connection(THD *thd) noexcept {
+static connection_t *alloc_connection(Channel_info *channel_info) noexcept {
   DBUG_ENTER("alloc_connection");
   DBUG_EXECUTE_IF("simulate_tp_alloc_connection_oom", DBUG_RETURN(nullptr););
 
   connection_t *connection = (connection_t *)my_malloc(
       key_memory_thread_pool_connection, sizeof(connection_t), 0);
   if (connection) {
-    connection->thd = thd;
+    connection->thd = nullptr;
+    connection->channel_info = channel_info;
     connection->waiting = false;
     connection->logged_in = false;
     connection->bound_to_poll_descriptor = false;
@@ -1256,40 +1262,21 @@ bool Thread_pool_connection_handler::add_connection(
     Channel_info *channel_info) {
   DBUG_ENTER("Thread_pool_connection_handler::add_connection");
 
-  THD *const thd = channel_info->create_thd();
-
-  if (unlikely(!thd)) {
-    channel_info->send_error_and_close_channel(ER_OUT_OF_RESOURCES, 0, false);
-    Connection_handler_manager::dec_connection_count();
-    DBUG_RETURN(true);
-  }
-
-  connection_t *const connection = alloc_connection(thd);
+  connection_t *const connection = alloc_connection(channel_info);
 
   if (unlikely(!connection)) {
-    // Tell THD dtor not to close the socket/channel in VIO, but only free
-    // VIO memory and end NET. Socket/channel will be closed by later
-    // Channel_info::send_error_and_close_channel() call.
-    thd->get_protocol_classic()->get_vio()->inactive = true;
-    delete thd;
     channel_info->send_error_and_close_channel(ER_OUT_OF_RESOURCES, 0, false);
     Connection_handler_manager::dec_connection_count();
     DBUG_RETURN(true);
   }
 
-  delete channel_info;
-
-  thd->set_new_thread_id();
-  thd->start_utime = my_micro_time();
-
-  thd->scheduler = &tp_event_functions;
-
-  Global_THD_manager::get_instance()->add_thd(thd);
-
-  thd->event_scheduler.data = connection;
+  // A worker creates the THD, so that this thread only accepts and queues.
+  static std::atomic<uint> next_group_key{0};
+  connection->group_key =
+      next_group_key.fetch_add(1, std::memory_order_relaxed);
 
   /* Assign connection to a group. */
-  thread_group_t *group = &all_groups[thd->thread_id() % group_count];
+  thread_group_t *group = &all_groups[connection->group_key % group_count];
 
   connection->thread_group = group;
 
@@ -1446,8 +1433,9 @@ static int start_io(connection_t *connection) {
     So we recalculate in which group the connection should be, based
     on thread_id and current group count, and migrate if necessary.
   */
+  // group_key stands in for the thread id, as in add_connection().
   thread_group_t *const group =
-      &all_groups[connection->thd->thread_id() % group_count];
+      &all_groups[connection->group_key % group_count];
 
   if (group != connection->thread_group) {
     if (change_group(connection, connection->thread_group, group)) return -1;
@@ -1466,11 +1454,68 @@ static int start_io(connection_t *connection) {
   return io_poll_start_read(group->pollfd, fd, connection);
 }
 
+/**
+  Create the THD of a connection that add_connection() queued. On failure,
+  close the connection and free it.
+
+  @return true if the connection was closed and freed
+*/
+
+static bool create_connection_thd(connection_t *connection) {
+  Channel_info *const channel_info = connection->channel_info;
+
+  // Workers keep the THD they last served in current_thd, and my_error()
+  // reports to current_thd. Create the THD with none, as the acceptor did.
+  current_thd = nullptr;
+  DBUG_EXECUTE_IF("threadpool_delay_create_thd", my_sleep(3000000););
+  THD *const thd = channel_info->create_thd();
+
+  if (unlikely(!thd)) {
+    channel_info->send_error_and_close_channel(ER_OUT_OF_RESOURCES, 0, false);
+    delete channel_info;
+    Connection_handler_manager::get_instance()->inc_aborted_connects();
+    Connection_handler_manager::dec_connection_count();
+
+    thread_group_t *const group = connection->thread_group;
+    mysql_mutex_lock(&group->mutex);
+    group->connection_count--;
+    mysql_mutex_unlock(&group->mutex);
+
+    my_free(connection);
+    return true;
+  }
+
+  delete channel_info;
+  connection->channel_info = nullptr;
+  connection->thd = thd;
+  connection->tickets = thd->variables.threadpool_high_prio_tickets;
+
+  thd->set_new_thread_id();
+  thd->start_utime = my_micro_time();
+
+  thd->scheduler = &tp_event_functions;
+
+  Global_THD_manager::get_instance()->add_thd(thd);
+
+  thd->event_scheduler.data = connection;
+
+  // close_connections() only kills the THDs registered when it looks, so
+  // kill one registered later the same way.
+  if (connection_events_loop_aborted()) {
+    mysql_mutex_lock(&thd->LOCK_thd_data);
+    thd->killed = THD::KILL_CONNECTION;
+    tp_post_kill_notification(thd);
+    mysql_mutex_unlock(&thd->LOCK_thd_data);
+  }
+  return false;
+}
+
 static void handle_event(connection_t *connection) {
   DBUG_ENTER("handle_event");
   int err;
 
   if (!connection->logged_in) {
+    if (!connection->thd && create_connection_thd(connection)) DBUG_VOID_RETURN;
     err = threadpool_add_connection(connection->thd, connection->logged_in);
   } else {
     err = threadpool_process_request(connection->thd);
