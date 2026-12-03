@@ -193,14 +193,19 @@ void threadpool_remove_connection(THD *thd, bool logged_in) {
 
   thd->release_resources();
 
-#ifdef HAVE_PSI_THREAD_INTERFACE
-  PSI_THREAD_CALL(delete_thread)(thd->get_psi());
-  mysql_thread_set_psi_THD(nullptr);
-#endif
-
   Global_THD_manager::get_instance()->remove_thd(thd);
   Connection_handler_manager::dec_connection_count();
+
+#ifdef HAVE_PSI_THREAD_INTERFACE
+  thd->set_psi(nullptr);
+  mysql_thread_set_psi_THD(nullptr);
+#endif
   delete thd;
+#ifdef HAVE_PSI_THREAD_INTERFACE
+  // Clears this thread's PSI pointer before freeing the PSI thread, which
+  // another connection can then reuse, as the per-thread handler does.
+  PSI_THREAD_CALL(delete_current_thread)();
+#endif
 }
 
 /**
