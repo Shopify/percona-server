@@ -1,0 +1,32 @@
+#
+# Pool workers, not the acceptor, create the THDs of new connections
+#
+# Clients connecting at once all log in, and none is left behind
+include/assert.inc [No connection was aborted]
+include/assert.inc [Every client ran its queries]
+# A queued connection counts in Threads_connected, and appears in the
+# processlist once a worker has created its THD
+SET GLOBAL debug = '+d,threadpool_delay_create_thd';
+include/assert.inc [The queued connection has no THD yet]
+SET GLOBAL debug = '-d,threadpool_delay_create_thd';
+result
+logged in after the delay
+# Connections move to their new group when thread_pool_size changes
+SET @saved_thread_pool_size = @@GLOBAL.thread_pool_size;
+SET GLOBAL thread_pool_size = 7;
+SELECT 'con1 after resize' AS result;
+result
+con1 after resize
+SELECT 'con2 after resize' AS result;
+result
+con2 after resize
+SELECT 'con4 opened after resize' AS result;
+result
+con4 opened after resize
+SET GLOBAL thread_pool_size = @saved_thread_pool_size;
+SELECT 'con3 after second resize' AS result;
+result
+con3 after second resize
+SELECT 'con4 after second resize' AS result;
+result
+con4 after second resize
