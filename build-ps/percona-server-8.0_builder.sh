@@ -579,10 +579,14 @@ install_deps() {
             apt-get -y install gcc-8 g++-8
             update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-7 700 --slave /usr/bin/g++ g++ /usr/bin/g++-7
             update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-8 800 --slave /usr/bin/g++ g++ /usr/bin/g++-8
-        elif [ x"${DIST}" = xnoble -o x"${DIST}" = xtrixie -o x"${DIST}" = xresolute ]; then
+        elif [ x"${DIST}" = xnoble -o x"${DIST}" = xtrixie ]; then
             apt-get -y install gcc-13 g++-13
             update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 100 --slave /usr/bin/g++ g++ /usr/bin/g++-13
             update-alternatives --install /usr/bin/cc cc /usr/bin/gcc-13 100
+        elif [ x"${DIST}" = xresolute ]; then
+            # resolute keeps its distro default compiler (GCC 15), matching
+            # upstream Percona 8.4.13 Resolute builds
+            :
         else
             apt-get -y install gcc-10 g++-10 cpp-10
             update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-10 100 --slave /usr/bin/g++ g++ /usr/bin/g++-10 --slave /usr/bin/gcov gcov /usr/bin/gcov-10
