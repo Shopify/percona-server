@@ -142,6 +142,9 @@ struct thread_group_data_t {
   mysql_mutex_t mutex;
   connection_queue_t queue;
   connection_queue_t high_prio_queue;
+  // New connections. queue_get() alternates them with queue, so a burst of
+  // logins can't hold back the queued work of established connections.
+  connection_queue_t login_queue;
   LiveStats queue_wait_stats;
   LiveStats hp_queue_wait_stats;
   worker_list_t waiting_threads;
@@ -159,6 +162,7 @@ struct thread_group_data_t {
   int shutdown_pipe[2];
   bool shutdown;
   bool stalled;
+  bool login_turn;
 };
 
 static_assert(sizeof(thread_group_data_t) < 512,
@@ -457,10 +461,17 @@ static connection_t *queue_get(thread_group_t *thread_group) noexcept {
     Don't pick events from the low priority queue if there are too many
     active + waiting threads.
   */
-  else if (!too_many_busy_threads(*thread_group) &&
-           (c = thread_group->queue.front())) {
-    thread_group->queue.remove(c);
-    record_queue_wait(thread_group->queue_wait_stats, c);
+  else if (!too_many_busy_threads(*thread_group)) {
+    connection_queue_t *const q =
+        (thread_group->queue.is_empty() ||
+         (thread_group->login_turn && !thread_group->login_queue.is_empty()))
+            ? &thread_group->login_queue
+            : &thread_group->queue;
+    if ((c = q->front())) {
+      q->remove(c);
+      thread_group->login_turn = (q == &thread_group->queue);
+      record_queue_wait(thread_group->queue_wait_stats, c);
+    }
   }
   DBUG_RETURN(c);
 }
@@ -577,7 +588,8 @@ static void *timer_thread(void *param) noexcept {
 */
 static bool queues_are_empty(const thread_group_t &tg) noexcept {
   return (tg.high_prio_queue.is_empty() &&
-          (tg.queue.is_empty() || too_many_busy_threads(tg)));
+          ((tg.queue.is_empty() && tg.login_queue.is_empty()) ||
+           too_many_busy_threads(tg)));
 }
 
 static void check_stall(thread_group_t *thread_group) {
@@ -1045,7 +1057,7 @@ static void queue_put(thread_group_t *thread_group, connection_t *connection) {
   if (admin) {
     thread_group->high_prio_queue.push_back(connection);
   } else {
-    thread_group->queue.push_back(connection);
+    thread_group->login_queue.push_back(connection);
   }
   if (thread_group->active_thread_count == 0)
     wake_or_create_thread(thread_group, admin);
@@ -1507,6 +1519,7 @@ static bool create_connection_thd(connection_t *connection) {
     tp_post_kill_notification(thd);
     mysql_mutex_unlock(&thd->LOCK_thd_data);
   }
+  DBUG_EXECUTE_IF("threadpool_delay_login", my_sleep(3000000););
   return false;
 }
 
@@ -1670,7 +1683,7 @@ int tp_get_requests_waiting_in_queue_count() noexcept {
     mysql_mutex_lock(&group->mutex);
 
     /* Count elements in low priority queue */
-    count += group->queue.elements();
+    count += group->queue.elements() + group->login_queue.elements();
 
     mysql_mutex_unlock(&group->mutex);
   }
@@ -1711,7 +1724,7 @@ int tp_get_threadpool_requests_starved_in_queue() noexcept {
     mysql_mutex_lock(&group->mutex);
 
     if (too_many_busy_threads(*group)) {
-      count += group->queue.elements();
+      count += group->queue.elements() + group->login_queue.elements();
     }
 
     mysql_mutex_unlock(&group->mutex);

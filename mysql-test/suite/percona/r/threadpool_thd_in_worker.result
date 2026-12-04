@@ -30,3 +30,9 @@ con3 after second resize
 SELECT 'con4 after second resize' AS result;
 result
 con4 after second resize
+# Queued logins don't hold back a query from an established connection
+SET GLOBAL thread_pool_size = 1;
+SET GLOBAL debug = '+d,threadpool_delay_login';
+include/assert.inc [The query ran while logins were still queued]
+SET GLOBAL debug = '-d,threadpool_delay_login';
+SET GLOBAL thread_pool_size = @saved_thread_pool_size;
