@@ -66,3 +66,28 @@ SELECT 'con4 after second resize' AS result;
 --disconnect con4
 --connection default
 --source include/wait_until_count_sessions.inc
+
+--echo # Queued logins don't hold back a query from an established connection
+SET GLOBAL thread_pool_size = 1;
+--connect (con_q,localhost,root,,)
+--connection default
+--let $connected = query_get_value(SHOW GLOBAL STATUS LIKE 'Threads_connected', Value, 1)
+# threadpool_delay_login holds a worker once the login it took from the queue
+# has a thread id, which Connections counts.
+--let $ids_before = query_get_value(SHOW GLOBAL STATUS LIKE 'Connections', Value, 1)
+SET GLOBAL debug = '+d,threadpool_delay_login';
+--exec for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do $MYSQL -e "SELECT 1" > /dev/null 2>&1 & done
+--let $wait_condition = SELECT VARIABLE_VALUE = $connected + 16 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Threads_connected'
+--source include/wait_condition.inc
+--connection con_q
+--let $ids_after = query_get_value(SHOW GLOBAL STATUS LIKE 'Connections', Value, 1)
+--let $assert_text = The query ran while logins were still queued
+--let $assert_cond = $ids_after - $ids_before < 16
+--source include/assert.inc
+--connection default
+SET GLOBAL debug = '-d,threadpool_delay_login';
+--let $wait_condition = SELECT VARIABLE_VALUE = $connected FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Threads_connected'
+--source include/wait_condition.inc
+--disconnect con_q
+SET GLOBAL thread_pool_size = @saved_thread_pool_size;
+--source include/wait_until_count_sessions.inc
