@@ -30,9 +30,19 @@ con3 after second resize
 SELECT 'con4 after second resize' AS result;
 result
 con4 after second resize
-# Queued logins don't hold back a query from an established connection
+# A group runs at most thread_pool_oversubscribe / 2 logins at once, at
+# least 1, and queued logins don't hold back a query from an established
+# connection
+SET @saved_oversubscribe = @@GLOBAL.thread_pool_oversubscribe;
+SET @saved_stall_limit = @@GLOBAL.thread_pool_stall_limit;
 SET GLOBAL thread_pool_size = 1;
+SET GLOBAL thread_pool_oversubscribe = 3;
+SET GLOBAL thread_pool_stall_limit = 60000;
 SET GLOBAL debug = '+d,threadpool_delay_login';
-include/assert.inc [The query ran while logins were still queued]
+include/assert.inc [One login ran at a time, and the query ran while the rest were queued]
+# A stuck login holds up the next one for about thread_pool_stall_limit
+SET GLOBAL thread_pool_stall_limit = 10;
 SET GLOBAL debug = '-d,threadpool_delay_login';
+SET GLOBAL thread_pool_stall_limit = @saved_stall_limit;
+SET GLOBAL thread_pool_oversubscribe = @saved_oversubscribe;
 SET GLOBAL thread_pool_size = @saved_thread_pool_size;

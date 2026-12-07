@@ -120,6 +120,8 @@ struct connection_t {
   bool logged_in;
   bool bound_to_poll_descriptor;
   bool waiting;
+  // Set while this connection's login counts against its group's login cap.
+  bool login_slot;
   uint tickets;
   ulonglong queue_enter_time;
   // Picks the group. The THD, and so the thread id, only exist once a worker
@@ -158,6 +160,11 @@ struct thread_group_data_t {
   /* Stats for the deadlock detection timer routine.*/
   int io_event_count;
   int queue_event_count;
+  // Logins running on workers, capped at max_logins() plus login_extra, which
+  // check_stall() raises while the running logins are stuck on their clients.
+  int logins_running;
+  int login_extra;
+  int login_event_count;
   ulonglong last_thread_creation_time;
   int shutdown_pipe[2];
   bool shutdown;
@@ -409,6 +416,21 @@ inline bool too_many_busy_threads(const thread_group_t &thread_group) noexcept {
 }
 
 /*
+  Logins a group runs at once: half its thread_pool_oversubscribe budget, at
+  least 1, so that a burst of logins can't take every worker from queries.
+*/
+
+inline int max_logins() noexcept {
+  const int half = (int)threadpool_oversubscribe / 2;
+  return half > 0 ? half : 1;
+}
+
+inline bool login_can_start(const thread_group_t &tg) noexcept {
+  return !tg.login_queue.is_empty() &&
+         tg.logins_running < max_logins() + tg.login_extra;
+}
+
+/*
    Checks if a given connection is eligible to enter the high priority queue
    based on its current thread_pool_high_prio_mode value, available high
    priority tickets and transactional state and whether any locks are held.
@@ -463,13 +485,18 @@ static connection_t *queue_get(thread_group_t *thread_group) noexcept {
   */
   else if (!too_many_busy_threads(*thread_group)) {
     connection_queue_t *const q =
-        (thread_group->queue.is_empty() ||
-         (thread_group->login_turn && !thread_group->login_queue.is_empty()))
+        login_can_start(*thread_group) &&
+                (thread_group->queue.is_empty() || thread_group->login_turn)
             ? &thread_group->login_queue
             : &thread_group->queue;
     if ((c = q->front())) {
       q->remove(c);
       thread_group->login_turn = (q == &thread_group->queue);
+      if (q == &thread_group->login_queue) {
+        c->login_slot = true;
+        thread_group->logins_running++;
+        thread_group->login_event_count++;
+      }
       record_queue_wait(thread_group->queue_wait_stats, c);
     }
   }
@@ -588,7 +615,7 @@ static void *timer_thread(void *param) noexcept {
 */
 static bool queues_are_empty(const thread_group_t &tg) noexcept {
   return (tg.high_prio_queue.is_empty() &&
-          ((tg.queue.is_empty() && tg.login_queue.is_empty()) ||
+          ((tg.queue.is_empty() && !login_can_start(tg)) ||
            too_many_busy_threads(tg)));
 }
 
@@ -644,6 +671,17 @@ static void check_stall(thread_group_t *thread_group) {
     thread_group->stalled = true;
     wake_or_create_thread(thread_group);
   }
+
+  // A login waiting on its client holds its slot until the client answers or
+  // gives up, so allow one more login for each stall_limit none could start.
+  if (!thread_group->login_event_count &&
+      !thread_group->login_queue.is_empty() &&
+      thread_group->logins_running >=
+          max_logins() + thread_group->login_extra) {
+    thread_group->login_extra++;
+    wake_or_create_thread(thread_group);
+  }
+  thread_group->login_event_count = 0;
 
   /* Reset queue event count */
   thread_group->queue_event_count = 0;
@@ -1257,6 +1295,7 @@ static connection_t *alloc_connection(Channel_info *channel_info) noexcept {
     connection->thd = nullptr;
     connection->channel_info = channel_info;
     connection->waiting = false;
+    connection->login_slot = false;
     connection->logged_in = false;
     connection->bound_to_poll_descriptor = false;
     connection->abs_wait_timeout = ULLONG_MAX;
@@ -1519,8 +1558,24 @@ static bool create_connection_thd(connection_t *connection) {
     tp_post_kill_notification(thd);
     mysql_mutex_unlock(&thd->LOCK_thd_data);
   }
-  DBUG_EXECUTE_IF("threadpool_delay_login", my_sleep(3000000););
+  // Reports the sleep as a wait, so the pool can start other work meanwhile.
+  DBUG_EXECUTE_IF("threadpool_delay_login", {
+    thd_wait_begin(thd, THD_WAIT_SLEEP);
+    my_sleep(3000000);
+    thd_wait_end(thd);
+  });
   return false;
+}
+
+/**
+  Free the login slot that queue_get() took for a connection's login.
+*/
+
+static void login_finished(thread_group_t *thread_group) noexcept {
+  mysql_mutex_lock(&thread_group->mutex);
+  if (--thread_group->logins_running < max_logins())
+    thread_group->login_extra = 0;
+  mysql_mutex_unlock(&thread_group->mutex);
 }
 
 static void handle_event(connection_t *connection) {
@@ -1528,8 +1583,15 @@ static void handle_event(connection_t *connection) {
   int err;
 
   if (!connection->logged_in) {
-    if (!connection->thd && create_connection_thd(connection)) DBUG_VOID_RETURN;
+    thread_group_t *const group = connection->thread_group;
+    const bool login_slot = connection->login_slot;
+    connection->login_slot = false;
+    if (!connection->thd && create_connection_thd(connection)) {
+      if (login_slot) login_finished(group);
+      DBUG_VOID_RETURN;
+    }
     err = threadpool_add_connection(connection->thd, connection->logged_in);
+    if (login_slot) login_finished(group);
   } else {
     err = threadpool_process_request(connection->thd);
   }

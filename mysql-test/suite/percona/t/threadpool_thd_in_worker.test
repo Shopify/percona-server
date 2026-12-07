@@ -67,13 +67,19 @@ SELECT 'con4 after second resize' AS result;
 --connection default
 --source include/wait_until_count_sessions.inc
 
---echo # Queued logins don't hold back a query from an established connection
+--echo # A group runs at most thread_pool_oversubscribe / 2 logins at once, at
+--echo # least 1, and queued logins don't hold back a query from an established
+--echo # connection
+SET @saved_oversubscribe = @@GLOBAL.thread_pool_oversubscribe;
+SET @saved_stall_limit = @@GLOBAL.thread_pool_stall_limit;
 SET GLOBAL thread_pool_size = 1;
+SET GLOBAL thread_pool_oversubscribe = 3;
+SET GLOBAL thread_pool_stall_limit = 60000;
 --connect (con_q,localhost,root,,)
 --connection default
 --let $connected = query_get_value(SHOW GLOBAL STATUS LIKE 'Threads_connected', Value, 1)
-# threadpool_delay_login holds a worker once the login it took from the queue
-# has a thread id, which Connections counts.
+# threadpool_delay_login holds a login's slot for 3 s once the login has a
+# thread id, which Connections counts.
 --let $ids_before = query_get_value(SHOW GLOBAL STATUS LIKE 'Connections', Value, 1)
 SET GLOBAL debug = '+d,threadpool_delay_login';
 --exec for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do $MYSQL -e "SELECT 1" > /dev/null 2>&1 & done
@@ -81,13 +87,19 @@ SET GLOBAL debug = '+d,threadpool_delay_login';
 --source include/wait_condition.inc
 --connection con_q
 --let $ids_after = query_get_value(SHOW GLOBAL STATUS LIKE 'Connections', Value, 1)
---let $assert_text = The query ran while logins were still queued
---let $assert_cond = $ids_after - $ids_before < 16
+--let $assert_text = One login ran at a time, and the query ran while the rest were queued
+--let $assert_cond = $ids_after - $ids_before = 1
 --source include/assert.inc
 --connection default
+--echo # A stuck login holds up the next one for about thread_pool_stall_limit
+SET GLOBAL thread_pool_stall_limit = 10;
+--let $wait_condition = SELECT VARIABLE_VALUE >= $ids_before + 16 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Connections'
+--source include/wait_condition.inc
 SET GLOBAL debug = '-d,threadpool_delay_login';
 --let $wait_condition = SELECT VARIABLE_VALUE = $connected FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Threads_connected'
 --source include/wait_condition.inc
 --disconnect con_q
+SET GLOBAL thread_pool_stall_limit = @saved_stall_limit;
+SET GLOBAL thread_pool_oversubscribe = @saved_oversubscribe;
 SET GLOBAL thread_pool_size = @saved_thread_pool_size;
 --source include/wait_until_count_sessions.inc
