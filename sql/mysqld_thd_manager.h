@@ -29,6 +29,7 @@
 #include <sys/types.h>
 #include <atomic>
 
+#include "map_helpers.h"
 #include "my_inttypes.h"
 #include "my_thread_local.h"  // my_thread_id
 #include "mysql/components/services/bits/mysql_cond_bits.h"
@@ -372,7 +373,7 @@ class Global_THD_manager {
   THD_array thd_list[NUM_PARTITIONS];
 
   // Array of thread ID in current use. Protected by LOCK_thread_ids.
-  typedef Prealloced_array<my_thread_id, 1000> Thread_id_array;
+  typedef malloc_unordered_set<my_thread_id> Thread_id_array;
   Thread_id_array thread_ids;
 
   mysql_cond_t COND_thd_list[NUM_PARTITIONS];

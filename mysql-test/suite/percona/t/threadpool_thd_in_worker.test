@@ -1,0 +1,93 @@
+--source include/have_debug.inc
+--source include/have_pool_of_threads.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # Pool workers, not the acceptor, create the THDs of new connections
+--echo #
+
+--echo # Clients connecting at once all log in, and none is left behind
+--let $aborted_before = query_get_value(SHOW GLOBAL STATUS LIKE 'Aborted_connects', Value, 1)
+--let $selects_before = query_get_value(SHOW GLOBAL STATUS LIKE 'Com_select', Value, 1)
+# A client that fails to connect only prints an error, so count what ran.
+--exec $MYSQL_SLAP --silent --create-schema=test --concurrency=200 --iterations=3 --number-of-queries=600 --query="SELECT 1"
+--source include/wait_until_count_sessions.inc
+--let $aborted_after = query_get_value(SHOW GLOBAL STATUS LIKE 'Aborted_connects', Value, 1)
+--let $selects_after = query_get_value(SHOW GLOBAL STATUS LIKE 'Com_select', Value, 1)
+--let $assert_text = No connection was aborted
+--let $assert_cond = $aborted_after = $aborted_before
+--source include/assert.inc
+--let $assert_text = Every client ran its queries
+--let $assert_cond = $selects_after - $selects_before >= 1800
+--source include/assert.inc
+
+--echo # A queued connection counts in Threads_connected, and appears in the
+--echo # processlist once a worker has created its THD
+SET GLOBAL debug = '+d,threadpool_delay_create_thd';
+--let $pid_file = $MYSQLTEST_VARDIR/tmp/threadpool_thd_in_worker.pid
+--let $output_file = $MYSQLTEST_VARDIR/tmp/threadpool_thd_in_worker.out
+--let $command = $MYSQL
+--let $command_opt = -e "SELECT 'logged in after the delay' AS result"
+--source include/start_proc_in_background.inc
+--let $wait_condition = SELECT VARIABLE_VALUE = 2 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Threads_connected'
+--source include/wait_condition.inc
+--let $assert_text = The queued connection has no THD yet
+--let $assert_cond = [SELECT COUNT(*) FROM information_schema.processlist WHERE COMMAND <> "Daemon" AND ID <> CONNECTION_ID()] = 0
+--source include/assert.inc
+SET GLOBAL debug = '-d,threadpool_delay_create_thd';
+--source include/wait_proc_to_finish.inc
+--cat_file $output_file
+--remove_file $pid_file
+--remove_file $output_file
+--source include/wait_until_count_sessions.inc
+
+--echo # Connections move to their new group when thread_pool_size changes
+SET @saved_thread_pool_size = @@GLOBAL.thread_pool_size;
+--connect (con1,localhost,root,,)
+--connect (con2,localhost,root,,)
+--connect (con3,localhost,root,,)
+--connection default
+SET GLOBAL thread_pool_size = 7;
+--connection con1
+SELECT 'con1 after resize' AS result;
+--connection con2
+SELECT 'con2 after resize' AS result;
+--connect (con4,localhost,root,,)
+SELECT 'con4 opened after resize' AS result;
+--connection default
+SET GLOBAL thread_pool_size = @saved_thread_pool_size;
+--connection con3
+SELECT 'con3 after second resize' AS result;
+--connection con4
+SELECT 'con4 after second resize' AS result;
+--disconnect con1
+--disconnect con2
+--disconnect con3
+--disconnect con4
+--connection default
+--source include/wait_until_count_sessions.inc
+
+--echo # Queued logins don't hold back a query from an established connection
+SET GLOBAL thread_pool_size = 1;
+--connect (con_q,localhost,root,,)
+--connection default
+--let $connected = query_get_value(SHOW GLOBAL STATUS LIKE 'Threads_connected', Value, 1)
+# threadpool_delay_login holds a worker once the login it took from the queue
+# has a thread id, which Connections counts.
+--let $ids_before = query_get_value(SHOW GLOBAL STATUS LIKE 'Connections', Value, 1)
+SET GLOBAL debug = '+d,threadpool_delay_login';
+--exec for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do $MYSQL -e "SELECT 1" > /dev/null 2>&1 & done
+--let $wait_condition = SELECT VARIABLE_VALUE = $connected + 16 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Threads_connected'
+--source include/wait_condition.inc
+--connection con_q
+--let $ids_after = query_get_value(SHOW GLOBAL STATUS LIKE 'Connections', Value, 1)
+--let $assert_text = The query ran while logins were still queued
+--let $assert_cond = $ids_after - $ids_before < 16
+--source include/assert.inc
+--connection default
+SET GLOBAL debug = '-d,threadpool_delay_login';
+--let $wait_condition = SELECT VARIABLE_VALUE = $connected FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Threads_connected'
+--source include/wait_condition.inc
+--disconnect con_q
+SET GLOBAL thread_pool_size = @saved_thread_pool_size;
+--source include/wait_until_count_sessions.inc

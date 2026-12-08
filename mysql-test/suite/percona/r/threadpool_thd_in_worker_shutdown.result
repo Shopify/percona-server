@@ -1,0 +1,8 @@
+#
+# Shutdown while a connection waits for a pool worker to create its THD
+#
+# restart:--thread-handling=pool-of-threads --thread-pool-size=2
+SET GLOBAL debug = '+d,threadpool_delay_create_thd';
+# The server exits instead of waiting for the queued connection
+# restart
+include/assert_grep.inc [The queued client lost its connection while logging in]

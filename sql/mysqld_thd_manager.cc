@@ -185,11 +185,11 @@ Global_THD_manager::Global_THD_manager()
   // The reserved thread ID should never be used by normal threads,
   // so mark it as in-use. This ID is used by temporary THDs never
   // added to the list of THDs.
-  thread_ids.push_back(reserved_thread_id);
+  thread_ids.insert(reserved_thread_id);
 }
 
 Global_THD_manager::~Global_THD_manager() {
-  thread_ids.erase_unique(reserved_thread_id);
+  thread_ids.erase(reserved_thread_id);
   for (int i = 0; i < NUM_PARTITIONS; i++) {
     assert(thd_list[i].empty());
     mysql_mutex_destroy(&LOCK_thd_list[i]);
@@ -256,7 +256,7 @@ my_thread_id Global_THD_manager::get_new_thread_id() {
   MUTEX_LOCK(lock, &LOCK_thread_ids);
   do {
     new_id = thread_id_counter++;
-  } while (!thread_ids.insert_unique(new_id).second);
+  } while (!thread_ids.insert(new_id).second);
   return new_id;
 }
 
@@ -264,7 +264,7 @@ void Global_THD_manager::release_thread_id(my_thread_id thread_id) {
   if (thread_id == reserved_thread_id)
     return;  // Some temporary THDs are never given a proper ID.
   MUTEX_LOCK(lock, &LOCK_thread_ids);
-  const size_t num_erased [[maybe_unused]] = thread_ids.erase_unique(thread_id);
+  const size_t num_erased [[maybe_unused]] = thread_ids.erase(thread_id);
   // Assert if the ID was not found in the list.
   assert(1 == num_erased);
 }
