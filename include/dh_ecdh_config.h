@@ -31,6 +31,7 @@
 #endif /* MYSQL_SERVER */
 
 #include <openssl/dh.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
 
@@ -338,7 +339,22 @@ bool set_ecdh(SSL_CTX *ctx) {
     return true;
   }
   if (eckey) EC_KEY_free(eckey);
-#else /* OPENSSL_VERSION_NUMBER < 0x10002000L */
+#elif OPENSSL_VERSION_NUMBER >= 0x30500000L
+  // Match MySQL 26.7 defaults (WL#17245). Optional names allow providers
+  // to omit unsupported groups, and '/' puts classical groups in a fallback
+  // tuple rather than giving them equal preference with post-quantum groups.
+  static constexpr char default_groups[] =
+      "?X25519MLKEM768:?secp384r1MLKEM1024:?secp256r1MLKEM768:"
+      "?MLKEM512:?MLKEM768/?X25519:?secp384r1:?secp256r1:?secp521r1";
+  static constexpr char fallback_groups[] =
+      "?X25519:?secp384r1:?secp256r1:?secp521r1";
+
+  if (SSL_CTX_set1_groups_list(ctx, const_cast<char *>(default_groups)) == 0) {
+    ERR_clear_error();
+    if (SSL_CTX_set1_groups_list(ctx, const_cast<char *>(fallback_groups)) == 0)
+      return true;
+  }
+#else
 
   int groups[] = {NID_X9_62_prime256v1, NID_secp384r1, NID_secp521r1};
   int group_size = sizeof(groups) / sizeof(int);
@@ -349,7 +365,7 @@ bool set_ecdh(SSL_CTX *ctx) {
   if (SSL_CTX_set_ecdh_auto(ctx, 1) == 0) return true;
 #endif /* OPENSSL_VERSION_NUMBER >= 0x10100000L */
 
-#endif /* OPENSSL_VERSION_NUMBER < 0x10002000L */
+#endif
   return false;
 }
 
