@@ -479,6 +479,13 @@ MYSQL_ADD_EXECUTABLE(rpl_event_ctx-t rpl_event_ctx-t.cc
   LINK_LIBRARIES rpl_event_ctx_lib gunit_small
 )
 
+IF(OPENSSL_MAJOR_MINOR_FIX_VERSION VERSION_GREATER_EQUAL "3.5")
+  MYSQL_ADD_EXECUTABLE(dh_ecdh_config-t dh_ecdh_config-t.cc
+    ADD_TEST dh_ecdh_config
+    LINK_LIBRARIES gunit_small OpenSSL::SSL OpenSSL::Crypto
+  )
+ENDIF()
+
 ADD_SUBDIRECTORY(ddl_rewriter)
 ADD_SUBDIRECTORY(innodb)
 ADD_SUBDIRECTORY(components/mysql_server)
